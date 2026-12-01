@@ -16,8 +16,18 @@ import torch.nn.functional as F
 
 def selective_scan(x, delta, A, B, C, D):
     """x, delta: (batch, T, d). A: (d, N). B, C: (batch, T, N). D: (d,). Returns y: (batch, T, d)."""
-    # TODO-M (selective scan): write your code here (see README).
-    raise NotImplementedError("TODO-M (selective scan)")
+    batch, T, d = x.shape
+    N = A.shape[1]
+    h = torch.zeros(batch, d, N, device=x.device, dtype=x.dtype)
+    ys = []
+    for t in range(T):
+        dt = delta[:, t, :, None]                                       # (batch, d, 1)
+        dA = torch.exp(dt * A[None, :, :])                              # (batch, d, N)
+        dBx = dt * B[:, t, None, :] * x[:, t, :, None]                  # (batch, d, N)
+        h = dA * h + dBx
+        yt = (C[:, t, None, :] * h).sum(dim=-1) + D * x[:, t]           # (batch, d)
+        ys.append(yt)
+    return torch.stack(ys, dim=1)
 
 
 class MambaBlock(nn.Module):

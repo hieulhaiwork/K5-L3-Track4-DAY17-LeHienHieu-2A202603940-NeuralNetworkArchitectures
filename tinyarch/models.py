@@ -6,6 +6,7 @@ Image models read x as 1x28x28. Sequence models read the image row by row: 28 st
 """
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from .attention import TransformerBlock
 from .mamba import MambaBlock
 from .raw import RawMLP
@@ -96,6 +97,76 @@ class RowTransformer(nn.Module):
         return self.head(self.norm(self.blocks(self.inp(rows(x)) + self.pos)).mean(1))
 
 
+class DWSepBlock(nn.Module):
+    """Depthwise separable conv block with BatchNorm, SiLU and optional residual connection."""
+    def __init__(self, c_in, c_out, k=3, residual=False):
+        super().__init__()
+        self.residual = residual and (c_in == c_out)
+        self.dw = nn.Conv2d(c_in, c_in, k, padding=k // 2, groups=c_in, bias=False)
+        self.bn1 = nn.BatchNorm2d(c_in)
+        self.pw = nn.Conv2d(c_in, c_out, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(c_out)
+
+    def forward(self, x):
+        h = F.silu(self.bn1(self.dw(x)))
+        h = self.bn2(self.pw(h))
+        return F.silu(h + x) if self.residual else F.silu(h)
+
+
+class MicroDWNet(nn.Module):
+    """1,750 params: 5-stage depthwise-separable residual CNN (3x3) + BN + SiLU + GAP."""
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, 8, 3, padding=1, bias=False),
+            nn.BatchNorm2d(8),
+            nn.SiLU(),
+        )
+        self.b1 = DWSepBlock(8, 12, k=3)
+        self.b2 = DWSepBlock(12, 16, k=3)
+        self.b3 = DWSepBlock(16, 16, k=3, residual=True)
+        self.b4 = DWSepBlock(16, 16, k=3, residual=True)
+        self.head = nn.Linear(16, 10)
+
+    def forward(self, x):
+        x = self.b1(self.stem(x))          # 28x28
+        x = F.max_pool2d(x, 2)             # 14x14
+        x = self.b3(self.b2(x))            # 14x14
+        x = F.max_pool2d(x, 2)             # 7x7
+        x = self.b4(x)                     # 7x7
+        return self.head(x.mean((2, 3)))
+
+
+class MicroDW5Net(nn.Module):
+    """1,896 params: large-kernel 5x5 depthwise-separable CNN + SE channel attention + GAP."""
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(1, 8, 3, padding=1, bias=False),
+            nn.BatchNorm2d(8),
+            nn.SiLU(),
+        )
+        self.b1 = DWSepBlock(8, 12, k=5)
+        self.b2 = DWSepBlock(12, 14, k=5)
+        self.b3 = DWSepBlock(14, 16, k=5)
+        self.se = nn.Sequential(
+            nn.Linear(16, 4),
+            nn.SiLU(),
+            nn.Linear(4, 16),
+            nn.Sigmoid(),
+        )
+        self.head = nn.Linear(16, 10)
+
+    def forward(self, x):
+        x = self.b1(self.stem(x))          # 28x28
+        x = F.max_pool2d(x, 2)             # 14x14
+        x = self.b2(x)                     # 14x14
+        x = F.max_pool2d(x, 2)             # 7x7
+        x = self.b3(x)                     # 7x7
+        g = x.mean((2, 3))
+        return self.head(g * self.se(g))
+
+
 MODELS = {
     "raw_mlp": lambda **k: RawMLP(),
     "cnn": lambda **k: CNN(**k),
@@ -106,11 +177,13 @@ MODELS = {
     "gru": lambda **k: RowRNN("gru", 72),
     "mamba": lambda **k: RowMamba(),
     "row_tf": lambda **k: RowTransformer(),
+    "micro_dw": lambda **k: MicroDWNet(),
+    "micro_dw5": lambda **k: MicroDW5Net(),
 }
 
 FAMILY = {"raw_mlp": "MLP", "cnn": "CNN", "cnn_attn": "CNN+attention", "vit": "Transformer",
           "rnn": "recurrence", "lstm": "recurrence", "gru": "recurrence", "mamba": "state-space",
-          "row_tf": "Transformer"}
+          "row_tf": "Transformer", "micro_dw": "DW-CNN", "micro_dw5": "DW-CNN+SE"}
 
 
 def n_params(m):
